@@ -247,6 +247,15 @@ const S = {
   // were coins at 44-47%; the 12 live trades below 40% had none. 6 paper tests: 7.6% of coins at 40%+ crashed
   // 40% or more, against 2.4% below. Live cannot sell before such a crash finishes (it lasts ~0.3s).
   maxTop10Pct: 40,
+  // WAVE SWITCH (paper only): with it ON, a paper trade counts against the fund only while a "runner" -- a paper
+  // trade that closed with a peak of waveRunnerPct% or more -- closed within the last waveWindowMin minutes.
+  // Otherwise the trade is WATCH-ONLY: same entry, exits and size, but it never touches the fund, savings,
+  // fees, stats or the Fund SL; it only keeps watching for runners. OFF by default and after every deploy.
+  waveSwitch: false,
+  waveRunnerPct: 50,
+  waveWindowMin: 30,
+  lastRunnerAt: null,      // when the last runner closed (counted or watch-only); cleared when paper starts
+  waveWasOn: null,         // last wave state logged, so the log shows each change once
   // LIVE's own entry limits -- same meaning and defaults as paper's minBuyers / maxSellers / maxHolderPct /
   // maxTop10Pct above, set separately in Live Settings. Changing one side never changes the other.
   liveMinBuyers: 10,
@@ -1531,19 +1540,22 @@ function performTierOneSale(trade, currentPriceUsd) {
   var slip = trade.slip || 0.005;
   var pnl = parseFloat((sellSize * pricePct - sellSize * slip - CFG.SOL_GAS).toFixed(4));
   var feePaid = parseFloat((sellSize * slip + CFG.SOL_GAS).toFixed(4));
-  S.totalFees = parseFloat((S.totalFees + feePaid).toFixed(4));
 
   var fundAmount = 0;
   var savingsAmount = 0;
-  if (pnl > CFG.MIN_SPLIT_WIN) {
-    savingsAmount = parseFloat((pnl * CFG.SAVINGS_PCT).toFixed(4));
-    fundAmount = parseFloat((pnl * (1 - CFG.SAVINGS_PCT)).toFixed(4));
-  } else {
-    fundAmount = pnl;
+  // A WATCH-ONLY trade (wave switch) records what the sale would have made but moves no money.
+  if (!trade.watchOnly) {
+    S.totalFees = parseFloat((S.totalFees + feePaid).toFixed(4));
+    if (pnl > CFG.MIN_SPLIT_WIN) {
+      savingsAmount = parseFloat((pnl * CFG.SAVINGS_PCT).toFixed(4));
+      fundAmount = parseFloat((pnl * (1 - CFG.SAVINGS_PCT)).toFixed(4));
+    } else {
+      fundAmount = pnl;
+    }
+    S.fund = parseFloat((S.fund + fundAmount).toFixed(4));
+    S.savings = parseFloat((S.savings + savingsAmount).toFixed(4));
+    markFunds('paper');
   }
-  S.fund = parseFloat((S.fund + fundAmount).toFixed(4));
-  S.savings = parseFloat((S.savings + savingsAmount).toFixed(4));
-  markFunds('paper');
 
   // Reduce the trade's remaining live size - everything downstream (the
   // eventual trail/SL close of the other half) now naturally operates on
@@ -1560,13 +1572,13 @@ function performTierOneSale(trade, currentPriceUsd) {
   trade.tier1FundAmount = fundAmount;
   trade.tier1SavingsAmount = savingsAmount;
 
-  log('TIER SALE ' + trade.tok.n + ' | sold 50% at +' + (pricePct * 100).toFixed(1) + '% | realized $' + pnl.toFixed(2) + ' | remaining 50% still running', 'win');
+  log((trade.watchOnly ? 'WATCH TIER SALE (no money) ' : 'TIER SALE ') + trade.tok.n + ' | sold 50% at +' + (pricePct * 100).toFixed(1) + '% | ' + (trade.watchOnly ? 'would have realized' : 'realized') + ' $' + pnl.toFixed(2) + ' | remaining 50% still running', trade.watchOnly ? 'info' : 'win');
 
   // Auto-lock ratchet - same logic as in closeTradeReal. This is a real,
   // immediately realized profit event and can create a genuine new fund
   // high the instant it happens, per explicit instruction: protect
   // profits as soon as they exist, don't wait for the whole trade to close.
-  if (S.autoLockEnabled && S.fund > S.sessionHighFund) {
+  if (!trade.watchOnly && S.autoLockEnabled && S.fund > S.sessionHighFund) {
     S.sessionHighFund = S.fund;
     var oldBase = S.dayStartFund;
     S.dayStartFund = S.fund;
@@ -1592,19 +1604,22 @@ function performTierTwoSale(trade, currentPriceUsd) {
   var slip = trade.slip || 0.005;
   var pnl = parseFloat((sellSize * pricePct - sellSize * slip - CFG.SOL_GAS).toFixed(4));
   var feePaid = parseFloat((sellSize * slip + CFG.SOL_GAS).toFixed(4));
-  S.totalFees = parseFloat((S.totalFees + feePaid).toFixed(4));
 
   var fundAmount = 0;
   var savingsAmount = 0;
-  if (pnl > CFG.MIN_SPLIT_WIN) {
-    savingsAmount = parseFloat((pnl * CFG.SAVINGS_PCT).toFixed(4));
-    fundAmount = parseFloat((pnl * (1 - CFG.SAVINGS_PCT)).toFixed(4));
-  } else {
-    fundAmount = pnl;
+  // A WATCH-ONLY trade (wave switch) records what the sale would have made but moves no money.
+  if (!trade.watchOnly) {
+    S.totalFees = parseFloat((S.totalFees + feePaid).toFixed(4));
+    if (pnl > CFG.MIN_SPLIT_WIN) {
+      savingsAmount = parseFloat((pnl * CFG.SAVINGS_PCT).toFixed(4));
+      fundAmount = parseFloat((pnl * (1 - CFG.SAVINGS_PCT)).toFixed(4));
+    } else {
+      fundAmount = pnl;
+    }
+    S.fund = parseFloat((S.fund + fundAmount).toFixed(4));
+    S.savings = parseFloat((S.savings + savingsAmount).toFixed(4));
+    markFunds('paper');
   }
-  S.fund = parseFloat((S.fund + fundAmount).toFixed(4));
-  S.savings = parseFloat((S.savings + savingsAmount).toFixed(4));
-  markFunds('paper');
 
   trade.size = parseFloat((trade.size - sellSize).toFixed(4));
 
@@ -1618,9 +1633,9 @@ function performTierTwoSale(trade, currentPriceUsd) {
   trade.tier2FundAmount = fundAmount;
   trade.tier2SavingsAmount = savingsAmount;
 
-  log('TIER 2 SALE ' + trade.tok.n + ' | sold half of remaining at +' + (pricePct * 100).toFixed(1) + '% | realized $' + pnl.toFixed(2) + ' | final 25% still running', 'win');
+  log((trade.watchOnly ? 'WATCH TIER 2 SALE (no money) ' : 'TIER 2 SALE ') + trade.tok.n + ' | sold half of remaining at +' + (pricePct * 100).toFixed(1) + '% | ' + (trade.watchOnly ? 'would have realized' : 'realized') + ' $' + pnl.toFixed(2) + ' | final 25% still running', trade.watchOnly ? 'info' : 'win');
 
-  if (S.autoLockEnabled && S.fund > S.sessionHighFund) {
+  if (!trade.watchOnly && S.autoLockEnabled && S.fund > S.sessionHighFund) {
     S.sessionHighFund = S.fund;
     var oldBase2 = S.dayStartFund;
     S.dayStartFund = S.fund;
@@ -1646,7 +1661,9 @@ function closeTradeReal(id, reason) {
   }
 
   var feePaid = tr.size * (tr.slip || 0.005) + CFG.SOL_GAS;
-  S.totalFees = parseFloat((S.totalFees + feePaid).toFixed(4));
+  // A WATCH-ONLY trade (wave switch) moves no money and never counts in the stats, fees or Fund SL;
+  // its CSV row still shows what it would have made.
+  if (!tr.watchOnly) S.totalFees = parseFloat((S.totalFees + feePaid).toFixed(4));
 
   // For a TIERED trade, tier 1's profit was already realized and banked
   // the instant it happened - this "pnl" here is only the REMAINING
@@ -1674,15 +1691,22 @@ function closeTradeReal(id, reason) {
   } else {
     fundAmount = pnl;
   }
-  S.fund = parseFloat((S.fund + fundAmount).toFixed(4));
-  S.savings = parseFloat((S.savings + savingsAmount).toFixed(4));
-  markFunds('paper');
+  if (tr.watchOnly) {
+    fundAmount = 0;
+    savingsAmount = 0;
+  } else {
+    S.fund = parseFloat((S.fund + fundAmount).toFixed(4));
+    S.savings = parseFloat((S.savings + savingsAmount).toFixed(4));
+    markFunds('paper');
+  }
 
   // Win/loss classification and the log message use blendedPnl - the
   // TRUE overall result of the original trade - not just this leg's own
   // number, since a tiered trade's tier-1 profit is real money already
   // banked, regardless of what the remaining half does afterward.
-  if (blendedPnl > 0) {
+  if (tr.watchOnly) {
+    log('WATCH CLOSE (no money) ' + tr.tok.n + (blendedPnl > 0 ? ' would have made +$' : ' would have lost -$') + Math.abs(blendedPnl).toFixed(2) + ' | ' + closeReason, 'info');
+  } else if (blendedPnl > 0) {
     var tierNote = tr.tieredSold ? ' | tier1 +$' + tier1Pnl.toFixed(2) + ' already banked' + (tr.tieredSold2 ? ' + tier2 +$' + tier2Pnl.toFixed(2) : '') : '';
     log((tr.isGrad ? 'GRAD ' : '') + tr.tok.n + ' +$' + blendedPnl.toFixed(2) + tierNote + ' | ' + closeReason, 'win');
     S.stats.w++;
@@ -1694,11 +1718,13 @@ function closeTradeReal(id, reason) {
     if (tr.isGrad) S.stats.gl++;
   }
 
-  S.stats.t++;
-  // A rug: the trade closed with the price at half its entry or worse.
-  if (tr.entryPrice > 0 && tr.currentPrice > 0 && tr.currentPrice / tr.entryPrice <= 0.5) S.stats.r++;
+  if (!tr.watchOnly) {
+    S.stats.t++;
+    // A rug: the trade closed with the price at half its entry or worse.
+    if (tr.entryPrice > 0 && tr.currentPrice > 0 && tr.currentPrice / tr.entryPrice <= 0.5) S.stats.r++;
+  }
 
-  if (S.autoLockEnabled && S.fund > S.sessionHighFund) {
+  if (!tr.watchOnly && S.autoLockEnabled && S.fund > S.sessionHighFund) {
     S.sessionHighFund = S.fund;
     var oldBase = S.dayStartFund;
     S.dayStartFund = S.fund;
@@ -1707,7 +1733,8 @@ function closeTradeReal(id, reason) {
     log('AUTO-LOCK: new high $' + S.fund.toFixed(2) + ' - stop loss raised (was $' + oldBase.toFixed(2) + ') | triggers below $' + newTrigger.toFixed(2), 'info');
   }
 
-  S.closed.unshift({
+  // The page's recent-trades list shows counted trades only (a watch-only trade is in the CSV).
+  if (!tr.watchOnly) S.closed.unshift({
     tok: tr.tok,
     closeReason: closeReason,
     pnl: parseFloat(pnl.toFixed(4)),
@@ -1788,7 +1815,7 @@ function closeTradeReal(id, reason) {
     // all-time change - this exact check is what would have caught the
     // $12.32-vs-$1.53 confusion immediately instead of requiring a
     // manual investigation.
-    netFundImpact: parseFloat(((fundAmount + (tr.tieredSold ? tr.tier1FundAmount : 0) + (tr.tieredSold2 ? tr.tier2FundAmount : 0)) - (tr.entrySlipCost || 0)).toFixed(4)),
+    netFundImpact: tr.watchOnly ? 0 : parseFloat(((fundAmount + (tr.tieredSold ? tr.tier1FundAmount : 0) + (tr.tieredSold2 ? tr.tier2FundAmount : 0)) - (tr.entrySlipCost || 0)).toFixed(4)),
     // Change 3: explicit fund vs savings split, per trade - not just the
     // combined PnL. Zero savingsAmount on losses/small wins is correct,
     // not a display bug.
@@ -1923,23 +1950,39 @@ function closeTradeReal(id, reason) {
     fundAfterTrade: parseFloat(S.fund.toFixed(4)),
     fundSLTriggerAt: parseFloat((S.dayStartFund * (1 - S.fundStopLossPct / 100)).toFixed(4)),
     autoLockStatus: S.autoLockEnabled ? 'ON' : 'OFF',
+    // WAVE SWITCH: a watch-only trade moved no money (FundAmount, SavingsAmount, NetFundImpact are 0);
+    // PnL still shows what it would have made.
+    watchOnly: !!tr.watchOnly,
+    waveOnAtEntry: !!tr.waveOnAtEntry,
+    minSinceRunner: (tr.minSinceRunner !== null && tr.minSinceRunner !== undefined) ? tr.minSinceRunner : null,
   };
 
-  P.trades.unshift(portfolioTrade);
-  if (P.trades.length > PAPER_TRADES_IN_MEMORY) P.trades.length = PAPER_TRADES_IN_MEMORY;
-  appendPaperTrade(portfolioTrade);
-  P.historyCount = (P.historyCount || 0) + 1;
-  P.allTime.t++;
-  P.allTime.totalPnl = parseFloat((P.allTime.totalPnl + pnl).toFixed(4));
-  P.allTime.totalFees = parseFloat((P.allTime.totalFees + feePaid).toFixed(4));
-  if (pnl > 0) P.allTime.w++; else P.allTime.l++;
-  if (pnl > P.allTime.bestPnl) P.allTime.bestPnl = parseFloat(pnl.toFixed(4));
-  if (pnl < P.allTime.worstPnl) P.allTime.worstPnl = parseFloat(pnl.toFixed(4));
-  if (!P.bestTrade || pnl > P.bestTrade.pnl) P.bestTrade = portfolioTrade;
-  if (!P.worstTrade || pnl < P.worstTrade.pnl) P.worstTrade = portfolioTrade;
-  if (P.allTime.t % 10 === 0) savePortfolio();
+  // A runner restarts the wave clock, counted or watch-only alike (the replay's rule: counted when it CLOSES).
+  if (portfolioTrade.peakGainPct >= S.waveRunnerPct) {
+    S.lastRunnerAt = Date.now();
+    log('RUNNER ' + portfolioTrade.name + ' peaked +' + portfolioTrade.peakGainPct.toFixed(1) + '%' + (tr.watchOnly ? ' (watch-only)' : '') + ' -- wave clock restarted (' + S.waveWindowMin + ' min)', 'info');
+    noteWaveState(true);
+  }
 
-  if (!S.bestTrade || pnl > S.bestTrade.pnl) {
+  // The CSV gets every trade; the page's totals and trade list get counted trades only.
+  appendPaperTrade(portfolioTrade);
+  if (!tr.watchOnly) {
+    P.trades.unshift(portfolioTrade);
+    if (P.trades.length > PAPER_TRADES_IN_MEMORY) P.trades.length = PAPER_TRADES_IN_MEMORY;
+    P.historyCount = (P.historyCount || 0) + 1;
+    P.allTime.t++;
+    P.allTime.totalPnl = parseFloat((P.allTime.totalPnl + pnl).toFixed(4));
+    P.allTime.totalFees = parseFloat((P.allTime.totalFees + feePaid).toFixed(4));
+    if (pnl > 0) P.allTime.w++; else P.allTime.l++;
+    if (pnl > P.allTime.bestPnl) P.allTime.bestPnl = parseFloat(pnl.toFixed(4));
+    if (pnl < P.allTime.worstPnl) P.allTime.worstPnl = parseFloat(pnl.toFixed(4));
+    if (!P.bestTrade || pnl > P.bestTrade.pnl) P.bestTrade = portfolioTrade;
+    if (!P.worstTrade || pnl < P.worstTrade.pnl) P.worstTrade = portfolioTrade;
+    if (P.allTime.t % 10 === 0) savePortfolio();
+  }
+
+  // Cooldowns below apply to watch-only trades too, so paper picks exactly the same coins either way.
+  if (!tr.watchOnly && (!S.bestTrade || pnl > S.bestTrade.pnl)) {
     S.bestTrade = {
       name: tr.tok && tr.tok.n ? tr.tok.n : '?',
       entryPrice: tr.entryPrice || 0,
@@ -2066,6 +2109,22 @@ var pendingEntryChecks = new Set();
 // cooldowns (paper's cooldowns never block live, and the reverse).
 var livePendingBuys = new Set();
 var liveCooldowns = new Map();
+
+// WAVE SWITCH helpers (see S.waveSwitch). The wave is on while the last runner closed within the window.
+// The runner clock runs whether the switch is ON or OFF, so the CSV always shows the wave state.
+function waveOnNow() {
+  return S.lastRunnerAt !== null && (Date.now() - S.lastRunnerAt) <= S.waveWindowMin * 60000;
+}
+function minSinceRunner() {
+  return S.lastRunnerAt === null ? null : parseFloat(((Date.now() - S.lastRunnerAt) / 60000).toFixed(1));
+}
+function noteWaveState(on) {
+  if (S.waveWasOn === on) return;
+  S.waveWasOn = on;
+  var note = S.waveSwitch ? '' : ' (wave switch is OFF: every trade counts anyway)';
+  if (on) log('WAVE ON: a runner (peak +' + S.waveRunnerPct + '% or more) closed ' + minSinceRunner() + ' min ago' + (S.waveSwitch ? ' -- new paper trades count' : note), 'info');
+  else log('WAVE OFF: no runner in the last ' + S.waveWindowMin + ' min' + (S.waveSwitch ? ' -- new paper trades are WATCH-ONLY (no money)' : note), 'info');
+}
 
 function paperSlotFree() {
   return S.running && !S.windingDown && !S.scheduleStopping && S.open.length < S.maxOpen;
@@ -2385,7 +2444,11 @@ async function tryEnterTokenInner(tok, freshPrice, triggerSource) {
     Math.min(0.004 + (size / Math.max(tok.liq || 1000, 100)) * 2.5, 0.15).toFixed(4)
   );
   var entrySlipCost = parseFloat((size * slip).toFixed(4));
-  S.fund = parseFloat((S.fund - entrySlipCost).toFixed(4));
+  // WAVE SWITCH: decided once, here, for the life of the trade. A watch-only trade pays nothing from the fund.
+  var waveOn = waveOnNow();
+  var watchOnly = S.waveSwitch && !waveOn;
+  noteWaveState(waveOn);
+  if (!watchOnly) S.fund = parseFloat((S.fund - entrySlipCost).toFixed(4));
 
   var trade = {
     id: Math.random().toString(36).substr(2, 9),
@@ -2446,10 +2509,13 @@ async function tryEnterTokenInner(tok, freshPrice, triggerSource) {
     devBanSkipsAtEntry: S.devBanSkips,
     dumperBought: dumperBoughtCoin(tok),
     startedBy: S.startedBy || 'Manual',
+    watchOnly: watchOnly,
+    waveOnAtEntry: waveOn,
+    minSinceRunner: minSinceRunner(),
   };
 
   S.open.push(trade);
-  log('ENTER ' + tok.n + ' [' + tok.src + '] | ' + tok.mint + ' | $' + size.toFixed(2) + ' | Entry $' + entryPrice.toFixed(8), 'entry');
+  log((watchOnly ? 'WATCH ENTER (no money) ' : 'ENTER ') + tok.n + ' [' + tok.src + '] | ' + tok.mint + ' | $' + size.toFixed(2) + ' | Entry $' + entryPrice.toFixed(8), watchOnly ? 'info' : 'entry');
 }
 
 // -- MAIN SCANNER (now a thin backup pass) -----------------------
@@ -2630,6 +2696,8 @@ function startBot() {
   S.fund = S.sessionFund;
   S.sessionHighFund = S.sessionFund;
   resetFundMarks('paper');
+  S.lastRunnerAt = null;   // wave switch: each session starts with no runner seen (the wave is OFF)
+  S.waveWasOn = null;
 
   startFeed();
 
@@ -2851,7 +2919,8 @@ app.get('/api/state', function(req, res) {
     scanCount: S.scanCount,
     rejectCount: S.rejectCount,
     rejectReasons: S.rejectReasons,
-    openTrades: S.open.map(function(t) {
+    // Watch-only trades (wave switch) are not shown as open positions: they hold no money.
+    openTrades: S.open.filter(function(t) { return !t.watchOnly; }).map(function(t) {
       return {
         id: t.id, sc: t.sc, size: t.size, tpl: t.tpl, tpPct: t.tpPct,
         sl: t.sl, chain: t.chain || 'solana', slip: t.slip, mint: t.mint, src: t.src,
@@ -2883,6 +2952,8 @@ app.get('/api/state', function(req, res) {
     maxSellers: S.maxSellers,
     maxHolderPct: S.maxHolderPct,
     maxTop10Pct: S.maxTop10Pct,
+    wave: { on: S.waveSwitch, runnerPct: S.waveRunnerPct, windowMin: S.waveWindowMin, waveOn: waveOnNow(),
+            minSinceRunner: minSinceRunner(), watchOpen: S.open.filter(function(t) { return t.watchOnly; }).length },
     liveMinBuyers: S.liveMinBuyers,
     liveMaxSellers: S.liveMaxSellers,
     liveMaxHolderPct: S.liveMaxHolderPct,
@@ -5847,6 +5918,20 @@ app.post('/api/settings', function(req, res) {
     var mt = parseFloat(req.body.maxTop10Pct);
     if (!isNaN(mt) && mt >= 20 && mt <= 80) { S.maxTop10Pct = parseFloat(mt.toFixed(1)); log('Max top 10: ' + S.maxTop10Pct + '% of supply for the 10 biggest wallets together', 'info'); }
   }
+  // WAVE SWITCH (paper only). Takes effect at the next paper entry; open trades keep what they started as.
+  if (req.body.waveSwitch !== undefined) {
+    S.waveSwitch = req.body.waveSwitch === true || req.body.waveSwitch === 'true';
+    S.waveWasOn = null;   // log the wave state again at the next entry, under the new setting
+    log('Wave switch: ' + (S.waveSwitch ? 'ON -- paper trades count only while a runner (peak +' + S.waveRunnerPct + '% or more) closed in the last ' + S.waveWindowMin + ' min; otherwise they are watch-only (no money)' : 'OFF -- every paper trade counts'), 'info');
+  }
+  if (req.body.waveRunnerPct !== undefined) {
+    var wr = parseFloat(req.body.waveRunnerPct);
+    if (!isNaN(wr) && wr >= 10 && wr <= 200) { S.waveRunnerPct = parseFloat(wr.toFixed(1)); log('Wave runner: a paper trade that peaks +' + S.waveRunnerPct + '% or more', 'info'); }
+  }
+  if (req.body.waveWindowMin !== undefined) {
+    var ww = parseFloat(req.body.waveWindowMin);
+    if (!isNaN(ww) && ww >= 5 && ww <= 180) { S.waveWindowMin = Math.round(ww); log('Wave window: ' + S.waveWindowMin + ' min after a runner', 'info'); }
+  }
   if (req.body.maxHolderPct !== undefined) {
     var mh = parseFloat(req.body.maxHolderPct);
     if (!isNaN(mh) && mh >= 5 && mh <= 50) { S.maxHolderPct = parseFloat(mh.toFixed(1)); log('Max holder: ' + S.maxHolderPct + '% of supply for any one wallet', 'info'); }
@@ -5886,6 +5971,7 @@ app.get('/api/portfolio/trades', async function(req, res) {
   var tokQ = q.token ? String(q.token).toUpperCase() : null;
   var exitQ = (q.exit && q.exit !== 'all') ? String(q.exit).toLowerCase() : null;
   var matches = function(t) {
+    if (t.watchOnly) return false;   // wave switch: watch-only trades are in the CSV, not in the page's list
     if (q.date && t.closedDate !== q.date) return false;
     if (tokQ && !(t.name && t.name.toUpperCase().indexOf(tokQ) >= 0)) return false;
     if (q.chain && q.chain !== 'all' && t.chain !== q.chain) return false;
@@ -5938,7 +6024,7 @@ function writeCsvInBatches(res, lines, done) {
 app.get('/api/portfolio/export', async function(req, res) {
   var sessionStartedAtStr = S.startTime ? new Date(S.startTime).toLocaleString('en-US', { timeZone: 'America/New_York' }) : '';
   var sessionEndedAtStr = (S.lastStopTime && !S.running) ? new Date(S.lastStopTime).toLocaleString('en-US', { timeZone: 'America/New_York' }) : '';
-  var header = ['Name','Mint','Chain','Source','Size','EntryPrice','ExitPrice','PnL','PnLPct','TickCount','PeakGainPct','SecToFirstUpdate','CloseReason','OpenedAt','ClosedAt','ClosedDate','Fees','EntryMcap','ExitMcap','EntryBuys','EntrySells','SessionStartedAt','SessionEndedAt','LargestSellUsd','MaxRepeatSellerCount','EntrySlipCost','NetFundImpact','FundAmount','SavingsAmount','HoldTimeSec','PoolSizeAtEntry','ScanCountAtEntry','TriggerTickJumpPct','EntryUniqueBuyers','EntryUniqueSellers','EntryDustSwaps','EntryRealSwaps','EntryPreVolatilityPct','EntryPreVolTickCount','FundAfterTrade','FundSLTriggerAt','AutoLockStatus','TrailTriggerTickJumpPct','LowestPricePct','PriceHistory','EntryLiquidityUsd','TieredSold','Tier1ExitPrice','Tier1RealizedPct','Tier1RealizedPnl','Tier1ClosedAt','EntryTrigger','WindingDownAtClose','SecondsSinceDiscovery','EntryDevBought','EntryDevSold','HasDevWalletData','TieredSold2','Tier2ExitPrice','Tier2RealizedPct','Tier2RealizedPnl','Tier2ClosedAt','TopHolderPct','Top10Pct','MayhemCoin','DevWallet','DevBanned','BanDropPct','DevBanSkips','CrashDropPct','CrashSeller','CrashSellUsd','CrashSellerBought','CrashSellerIsDev','CrashSellerRepeat','DumperBought','StartedBy'].join(',');
+  var header = ['Name','Mint','Chain','Source','Size','EntryPrice','ExitPrice','PnL','PnLPct','TickCount','PeakGainPct','SecToFirstUpdate','CloseReason','OpenedAt','ClosedAt','ClosedDate','Fees','EntryMcap','ExitMcap','EntryBuys','EntrySells','SessionStartedAt','SessionEndedAt','LargestSellUsd','MaxRepeatSellerCount','EntrySlipCost','NetFundImpact','FundAmount','SavingsAmount','HoldTimeSec','PoolSizeAtEntry','ScanCountAtEntry','TriggerTickJumpPct','EntryUniqueBuyers','EntryUniqueSellers','EntryDustSwaps','EntryRealSwaps','EntryPreVolatilityPct','EntryPreVolTickCount','FundAfterTrade','FundSLTriggerAt','AutoLockStatus','TrailTriggerTickJumpPct','LowestPricePct','PriceHistory','EntryLiquidityUsd','TieredSold','Tier1ExitPrice','Tier1RealizedPct','Tier1RealizedPnl','Tier1ClosedAt','EntryTrigger','WindingDownAtClose','SecondsSinceDiscovery','EntryDevBought','EntryDevSold','HasDevWalletData','TieredSold2','Tier2ExitPrice','Tier2RealizedPct','Tier2RealizedPnl','Tier2ClosedAt','TopHolderPct','Top10Pct','MayhemCoin','DevWallet','DevBanned','BanDropPct','DevBanSkips','CrashDropPct','CrashSeller','CrashSellUsd','CrashSellerBought','CrashSellerIsDev','CrashSellerRepeat','DumperBought','StartedBy','WatchOnly','WaveOnAtEntry','MinSinceRunner'].join(',');
   // The file holds the oldest trade first; the CSV lists the newest first, as it always has.
   var body = [];
   try {
@@ -6032,6 +6118,9 @@ function paperCsvRow(t, sessionStartedAtStr, sessionEndedAtStr) {
       csvSafe(t.crashSellerRepeat || ''),
       csvSafe(t.dumperBought || ''),
       csvSafe(t.startedBy || ''),
+      t.watchOnly ? 'Yes' : 'No',
+      t.waveOnAtEntry ? 'Yes' : 'No',
+      (t.minSinceRunner !== null && t.minSinceRunner !== undefined) ? t.minSinceRunner : '',
     ].join(',');
 }
 
@@ -6188,6 +6277,8 @@ app.post('/api/paper/new-test', function(req, res) {
     S.sessionHighFund = S.sessionFund;
     S.savings = 0;
     S.fundMarks.paper = null;   // a fresh test: shown again once paper starts
+    S.lastRunnerAt = null;      // wave switch: the runner clock starts over
+    S.waveWasOn = null;
     S.totalFees = 0;
     S.bestTrade = null;
     S.windingDown = false;

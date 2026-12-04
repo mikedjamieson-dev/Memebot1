@@ -214,6 +214,7 @@ body{background:var(--bg);color:var(--text);font-family:'Share Tech Mono',monosp
 
   <!-- Settings -->
   <div id="schedule-line" style="font-family:'Share Tech Mono',monospace;font-size:11px;color:var(--dim);margin:6px 0;">⏰ Schedule: OFF</div>
+  <div id="wave-line" style="font-family:'Share Tech Mono',monospace;font-size:11px;color:var(--dim);margin:6px 0;">🌊 Wave switch: OFF</div>
   <button class="settings-toggle" onclick="toggleSettings()">⚙ SETTINGS</button>
   <div class="settings-panel" id="settings-panel">
     <div class="settings-menu" id="settings-menu">
@@ -228,6 +229,7 @@ body{background:var(--bg);color:var(--text);font-family:'Share Tech Mono',monosp
       <div class="settings-menu-item" onclick="openSub('sub-maxholder')"><span>🐋 MAX HOLDER %</span><span class="settings-menu-arrow">›</span></div>
       <div class="settings-menu-item" onclick="openSub('sub-maxtop10')"><span>👥 MAX TOP 10 %</span><span class="settings-menu-arrow">›</span></div>
       <div class="settings-menu-item" onclick="openSub('sub-schedule')"><span>⏰ SCHEDULE</span><span class="settings-menu-arrow">›</span></div>
+      <div class="settings-menu-item" onclick="openSub('sub-wave')"><span>🌊 WAVE SWITCH</span><span class="settings-menu-arrow">›</span></div>
       <div class="settings-menu-item" onclick="openSub('sub-newtest')"><span>🔄 NEW PAPER TEST</span><span class="settings-menu-arrow">›</span></div>
     </div>
 
@@ -362,6 +364,24 @@ body{background:var(--bg);color:var(--text);font-family:'Share Tech Mono',monosp
       <div class="settings-hint">At the start time the bot does exactly what Start (paper) or the live switch does. At the stop time it takes no new trades; open trades finish by their normal rules, then it stops. It only acts when the clock passes a start or stop time while that switch is ON, so turning a switch on in the middle of the window does not start anything until the next start time. If the Fund SL hits or you stop it by hand, it stays stopped until the next start time. The Start/Stop buttons always work. Both switches go back to OFF after every deploy.</div>
       <button class="settings-save" onclick="saveSchedule()">SAVE SCHEDULE</button>
       <div class="settings-status" id="status-schedule"></div>
+    </div>
+
+    <!-- Wave switch (paper only) -->
+    <div class="settings-sub" id="sub-wave">
+      <button class="settings-back" onclick="closeSub('sub-wave')">← BACK</button>
+      <div class="settings-sub-title">WAVE SWITCH</div>
+      <div class="settings-lbl">WAVE SWITCH</div>
+      <div class="tp-mode-row">
+        <button class="tp-btn" id="btn-wave-on" onclick="setWavePick(true)">● ON</button>
+        <button class="tp-btn active" id="btn-wave-off" onclick="setWavePick(false)">○ OFF</button>
+      </div>
+      <div class="settings-lbl">RUNNER % (A TRADE THAT PEAKS THIS MUCH OR MORE)</div>
+      <input class="settings-input" id="input-wave-runner" type="number" min="10" max="200" step="1" placeholder="e.g. 50"/>
+      <div class="settings-lbl">WINDOW (MINUTES ONE RUNNER KEEPS THE WAVE ON)</div>
+      <input class="settings-input" id="input-wave-window" type="number" min="5" max="180" step="1" placeholder="e.g. 30"/>
+      <div class="settings-hint">Current: <span id="current-wave-display">OFF | runner +50% | window 30 min</span>. With the switch ON, a paper trade counts against the fund only if a runner closed within the window. Otherwise it is WATCH-ONLY: same coin, entry, exits and size, but no money -- it never touches the fund, savings, fees, stats or the Fund SL; it only watches for runners. Each paper session starts with the wave OFF. Watch-only trades are in the CSV (WatchOnly = Yes), not in the page's totals. Paper only -- live is not affected. Runner 10-200, window 5-180. Resets to OFF, 50, 30 on a deploy.</div>
+      <button class="settings-save" onclick="saveWave()">SAVE WAVE SWITCH</button>
+      <div class="settings-status" id="status-wave"></div>
     </div>
 
     <!-- Max Top 10 % -->
@@ -1438,6 +1458,34 @@ async function saveSchedule() {
   el.style.color = ok ? 'var(--green)' : 'var(--red)';
 }
 
+var wavePick = false, waveEdited = false;
+function setWavePick(on) {
+  wavePick = !!on; waveEdited = true;
+  document.getElementById('btn-wave-on').classList.toggle('active', wavePick);
+  document.getElementById('btn-wave-off').classList.toggle('active', !wavePick);
+}
+
+async function saveWave() {
+  var el = document.getElementById('status-wave');
+  var body = { waveSwitch: wavePick };
+  var rRaw = document.getElementById('input-wave-runner').value;
+  var wRaw = document.getElementById('input-wave-window').value;
+  if (rRaw !== '') {
+    var r = parseInt(rRaw);
+    if (isNaN(r) || r < 10 || r > 200) { el.textContent = 'Runner: enter 10-200'; el.style.color = 'var(--red)'; return; }
+    body.waveRunnerPct = r;
+  }
+  if (wRaw !== '') {
+    var w = parseInt(wRaw);
+    if (isNaN(w) || w < 5 || w > 180) { el.textContent = 'Window: enter 5-180'; el.style.color = 'var(--red)'; return; }
+    body.waveWindowMin = w;
+  }
+  var ok = await apiPost(body);
+  waveEdited = false;
+  el.textContent = ok ? '✅ Wave switch ' + (wavePick ? 'ON' : 'OFF') + ' saved' : '❌ Failed';
+  el.style.color = ok ? 'var(--green)' : 'var(--red)';
+}
+
 async function saveMaxTop10() {
   var el = document.getElementById('status-maxtop10');
   var raw = document.getElementById('input-maxtop10').value;
@@ -1946,6 +1994,24 @@ async function fetchState() {
         var si = document.getElementById('input-sched-start'), so = document.getElementById('input-sched-stop');
         if (si && document.activeElement !== si) si.value = sc.start;
         if (so && document.activeElement !== so) so.value = sc.stop;
+      }
+    }
+    if (data.wave) {
+      var wv = data.wave;
+      var waveText = (wv.on ? 'ON' : 'OFF') + ' | runner +' + wv.runnerPct + '% | window ' + wv.windowMin + ' min';
+      var wd = document.getElementById('current-wave-display');
+      if (wd) wd.textContent = waveText;
+      var wl = document.getElementById('wave-line');
+      if (wl) {
+        var ago = (wv.minSinceRunner === null || wv.minSinceRunner === undefined) ? 'no runner yet' : 'last runner ' + wv.minSinceRunner + ' min ago';
+        wl.textContent = wv.on
+          ? '🌊 Wave switch: ON | Wave: ' + (wv.waveOn ? 'ON -- trades count' : 'OFF -- watch-only') + ' (' + ago + ')' + (wv.watchOpen ? ' | ' + wv.watchOpen + ' watch-only open' : '')
+          : '🌊 Wave switch: OFF (' + ago + ')';
+      }
+      if (!waveEdited) {
+        wavePick = !!wv.on;
+        var bOn = document.getElementById('btn-wave-on'), bOff = document.getElementById('btn-wave-off');
+        if (bOn && bOff) { bOn.classList.toggle('active', wavePick); bOff.classList.toggle('active', !wavePick); }
       }
     }
     var maxTop10Disp = document.getElementById('current-maxtop10-display');
