@@ -247,6 +247,9 @@ const S = {
   // were coins at 44-47%; the 12 live trades below 40% had none. 6 paper tests: 7.6% of coins at 40%+ crashed
   // 40% or more, against 2.4% below. Live cannot sell before such a crash finishes (it lasts ~0.3s).
   maxTop10Pct: 40,
+  // MIN TOP 10 %: skip a coin whose 10 biggest wallets together hold LESS than this % (0 = off).
+  // Same measurement as maxTop10Pct. Must stay below maxTop10Pct. Resets to 0 on a deploy.
+  minTop10Pct: 0,
   // WAVE SWITCH (paper only): with it ON, a paper trade counts against the fund only while a "runner" -- a paper
   // trade that closed with a peak of waveRunnerPct% or more -- closed within the last waveWindowMin minutes.
   // Otherwise the trade is WATCH-ONLY: same entry, exits and size, but it never touches the fund, savings,
@@ -262,6 +265,7 @@ const S = {
   liveMaxSellers: 1,
   liveMaxHolderPct: 20,
   liveMaxTop10Pct: 40,
+  liveMinTop10Pct: 0,      // live's own MIN TOP 10 % (0 = off), separate from paper's
   // Dev wallets banned for DEV_BAN_MS after one of their coins, held by the bot, dropped DEV_BAN_DROP or more
   // in a single price move (paper or live). wallet -> time the ban ends. Cleared by a deploy.
   devBans: new Map(),
@@ -757,7 +761,7 @@ async function checkWalletConcentrationOnChain(mintStr, src) {
 // The check above only MEASURES the coin (shared by paper and live). Each side then applies its own limits:
 // paper S.maxHolderPct / S.maxTop10Pct, live S.liveMaxHolderPct / S.liveMaxTop10Pct.
 // Returns null when the coin passes, else { top10: true|false, reason }.
-function holderLimitFail(c, maxHolderPct, maxTop10Pct) {
+function holderLimitFail(c, maxHolderPct, maxTop10Pct, minTop10Pct) {
   if (!c || c.unknown || !c.safe) return null;   // unknown is handled by the caller
   var of = ' of the ' + (c.mayhem ? 'normal billion' : 'total supply');
   if ((c.topPct || 0) >= maxHolderPct / 100) {
@@ -765,6 +769,11 @@ function holderLimitFail(c, maxHolderPct, maxTop10Pct) {
   }
   if ((c.top10Pct || 0) >= maxTop10Pct / 100) {
     return { top10: true, reason: 'the 10 biggest wallets hold ' + (c.top10Pct * 100).toFixed(1) + '%' + of + ' (limit ' + maxTop10Pct + '%)' + (c.agentText || '') };
+  }
+  // MIN TOP 10 % (0 = off): a coin exactly at the minimum passes. Compared on the same 2-decimal % the CSV's
+  // Top10Pct column shows, so the setting and the CSV always agree.
+  if (minTop10Pct > 0 && parseFloat(((c.top10Pct || 0) * 100).toFixed(2)) < minTop10Pct) {
+    return { top10: true, below: true, reason: 'the 10 biggest wallets hold only ' + ((c.top10Pct || 0) * 100).toFixed(2) + '%' + of + ' (minimum ' + minTop10Pct + '%)' + (c.agentText || '') };
   }
   return null;
 }
@@ -802,8 +811,8 @@ function liveEntryVerdict(tok, c) {
   };
   if (!c || c.unknown) return no('check_failed', 'the wallet check could not measure this coin (' + ((c && c.reason) || 'no answer') + '), so it is not traded', true);
   if (!c.safe) return no('live_wallet_concentration', c.reason + ' -- not traded', true);
-  var liveLimit = holderLimitFail(c, S.liveMaxHolderPct, S.liveMaxTop10Pct);
-  if (liveLimit) return no(liveLimit.top10 ? 'top10_above_max' : 'live_wallet_concentration', liveLimit.reason + ' -- not traded (live limits)', true);
+  var liveLimit = holderLimitFail(c, S.liveMaxHolderPct, S.liveMaxTop10Pct, S.liveMinTop10Pct);
+  if (liveLimit) return no(liveLimit.below ? 'top10_below_min' : liveLimit.top10 ? 'top10_above_max' : 'live_wallet_concentration', liveLimit.reason + ' -- not traded (live limits)', true);
   if (tok.devSold) return no('dev_wallet_sold_race', 'the dev wallet sold while the wallet check was running', false);
   if (!S.liveTradingEnabled || S.liveWindingDown) return no('live_turned_off_during_check', 'live trading was turned off or is winding down', false);
   if (rpcgate.entryPaused()) return no('rpc_slow_paused', 'the node is running slow, new buys are paused -- ' + rpcgate.pauseReason(), false);
@@ -2407,10 +2416,10 @@ async function tryEnterTokenInner(tok, freshPrice, triggerSource) {
       if(diag) feedLog('DIAG '+tok.n+' | SKIP: wallet check could not measure the coin ('+((concCheck && concCheck.reason) || 'no answer')+')', 'info');
       return;
     }
-    var paperLimit = concCheck.safe ? holderLimitFail(concCheck, S.maxHolderPct, S.maxTop10Pct) : { top10: false, reason: concCheck.reason };
+    var paperLimit = concCheck.safe ? holderLimitFail(concCheck, S.maxHolderPct, S.maxTop10Pct, S.minTop10Pct) : { top10: false, reason: concCheck.reason };
     if (paperLimit) {
       S.rejectCount++;
-      paperSkip(paperLimit.top10 ? 'top10_above_max' : 'wallet_concentration');
+      paperSkip(paperLimit.below ? 'top10_below_min' : paperLimit.top10 ? 'top10_above_max' : 'wallet_concentration');
       if(diag) feedLog('DIAG '+tok.n+' | SKIP: '+paperLimit.reason, 'info');
       return;
     }
@@ -2952,12 +2961,14 @@ app.get('/api/state', function(req, res) {
     maxSellers: S.maxSellers,
     maxHolderPct: S.maxHolderPct,
     maxTop10Pct: S.maxTop10Pct,
+    minTop10Pct: S.minTop10Pct,
     wave: { on: S.waveSwitch, runnerPct: S.waveRunnerPct, windowMin: S.waveWindowMin, waveOn: waveOnNow(),
             minSinceRunner: minSinceRunner(), watchOpen: S.open.filter(function(t) { return t.watchOnly; }).length },
     liveMinBuyers: S.liveMinBuyers,
     liveMaxSellers: S.liveMaxSellers,
     liveMaxHolderPct: S.liveMaxHolderPct,
     liveMaxTop10Pct: S.liveMaxTop10Pct,
+    liveMinTop10Pct: S.liveMinTop10Pct,
     schedule: { paper: S.schedule.paper, live: S.schedule.live, start: S.schedule.start, stop: S.schedule.stop,
                 startText: hmText(S.schedule.start), stopText: hmText(S.schedule.stop), paperStopping: S.scheduleStopping },
     logs: S.logs.slice(0, 100),
@@ -5912,11 +5923,33 @@ app.post('/api/settings', function(req, res) {
   }
   if (req.body.liveMaxTop10Pct !== undefined) {
     var lmt = parseFloat(req.body.liveMaxTop10Pct);
-    if (!isNaN(lmt) && lmt >= 20 && lmt <= 80) { S.liveMaxTop10Pct = parseFloat(lmt.toFixed(1)); liveLog('LIVE max top 10: ' + S.liveMaxTop10Pct + '% of supply for the 10 biggest wallets together', 'info'); }
+    if (!isNaN(lmt) && lmt >= 20 && lmt <= 80) {
+      if (lmt <= S.liveMinTop10Pct) return res.status(400).json({ error: 'Live MAX TOP 10 must be above live MIN TOP 10 (' + S.liveMinTop10Pct + '%)' });
+      S.liveMaxTop10Pct = parseFloat(lmt.toFixed(1)); liveLog('LIVE max top 10: ' + S.liveMaxTop10Pct + '% of supply for the 10 biggest wallets together', 'info');
+    }
+  }
+  if (req.body.liveMinTop10Pct !== undefined) {
+    var lnt = parseFloat(req.body.liveMinTop10Pct);
+    if (!isNaN(lnt) && lnt >= 0 && lnt <= 60) {
+      if (lnt >= S.liveMaxTop10Pct) return res.status(400).json({ error: 'Live MIN TOP 10 must be below live MAX TOP 10 (' + S.liveMaxTop10Pct + '%)' });
+      S.liveMinTop10Pct = parseFloat(lnt.toFixed(1));
+      liveLog('LIVE min top 10: ' + (S.liveMinTop10Pct > 0 ? 'skip coins whose 10 biggest wallets hold less than ' + S.liveMinTop10Pct + '% of supply' : 'OFF (0)'), 'info');
+    }
   }
   if (req.body.maxTop10Pct !== undefined) {
     var mt = parseFloat(req.body.maxTop10Pct);
-    if (!isNaN(mt) && mt >= 20 && mt <= 80) { S.maxTop10Pct = parseFloat(mt.toFixed(1)); log('Max top 10: ' + S.maxTop10Pct + '% of supply for the 10 biggest wallets together', 'info'); }
+    if (!isNaN(mt) && mt >= 20 && mt <= 80) {
+      if (mt <= S.minTop10Pct) return res.status(400).json({ error: 'MAX TOP 10 must be above MIN TOP 10 (' + S.minTop10Pct + '%)' });
+      S.maxTop10Pct = parseFloat(mt.toFixed(1)); log('Max top 10: ' + S.maxTop10Pct + '% of supply for the 10 biggest wallets together', 'info');
+    }
+  }
+  if (req.body.minTop10Pct !== undefined) {
+    var nt = parseFloat(req.body.minTop10Pct);
+    if (!isNaN(nt) && nt >= 0 && nt <= 60) {
+      if (nt >= S.maxTop10Pct) return res.status(400).json({ error: 'MIN TOP 10 must be below MAX TOP 10 (' + S.maxTop10Pct + '%)' });
+      S.minTop10Pct = parseFloat(nt.toFixed(1));
+      log('Min top 10: ' + (S.minTop10Pct > 0 ? 'skip coins whose 10 biggest wallets hold less than ' + S.minTop10Pct + '% of supply' : 'OFF (0)'), 'info');
+    }
   }
   // WAVE SWITCH (paper only). Takes effect at the next paper entry; open trades keep what they started as.
   if (req.body.waveSwitch !== undefined) {
